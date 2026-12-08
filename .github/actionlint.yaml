@@ -2,6 +2,7 @@
 self-hosted-runner:
   labels:
     - administration
+    - ansible
     - api-protection
     - api-specs
     - api-specs-enriched
@@ -44,6 +45,7 @@ self-hosted-runner:
     - multi-cloud-networking
     - nginx
     - observability
+    - order-of-operations
     - origin-server
     - prompt-charity
     - starlight-llms-txt
