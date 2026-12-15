@@ -107,8 +107,16 @@ XCSH_ARM64_SIGNING_GUARD = (
     "((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || "
     "(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}"
 )
+XCSH_INTEL_SIGNING_JOB = (XCSH_ARM64_SIGNING_WORKFLOW, "sign-intel")
+XCSH_INTEL_SIGNING_GUARD = XCSH_ARM64_SIGNING_GUARD.replace(
+    "inputs.release_arch == 'arm64'", "inputs.release_arch == 'x64'", 1
+)
+XCSH_INTEL_SIGNING_ROUTE = (
+    "${{ inputs.intel_on_imac && "
+    """fromJSON('{"group":"xcsh-imac-release","labels":"xcsh-imac-release-arm64"}') """
+    "|| 'macos-26-intel' }}"
+)
 XCSH_ARM64_VERIFY_WORKFLOW = ".github/workflows/macos-release-verification.yml"
-XCSH_X64_QUALIFY_WORKFLOW = ".github/workflows/macos-x64-qualification.yml"
 XCSH_X64_CI_WORKFLOW = ".github/workflows/macos-x64-ci.yml"
 XCSH_X64_ROUTE = {"group": "xcsh-imac-x64", "labels": "xcsh-imac-x64"}
 XCSH_ARM64_VERIFY_GUARD = (
@@ -120,10 +128,6 @@ XCSH_ARM64_VERIFY_GUARD = (
     "'f5-sales-demo/xcsh/.github/workflows/macos-release-rehearsal.yml@refs/heads/main') || "
     "(!inputs.rehearsal && github.workflow_ref == "
     "'f5-sales-demo/xcsh/.github/workflows/release-github-backfill.yml@refs/heads/main')))) }}"
-)
-XCSH_X64_QUALIFY_GUARD = (
-    "github.repository == 'f5-sales-demo/xcsh' && github.event_name == 'workflow_dispatch' && "
-    "github.ref == 'refs/heads/main'"
 )
 XCSH_X64_CI_GUARD = (
     "${{ github.repository == 'f5-sales-demo/xcsh' && github.ref == 'refs/heads/main' && "
@@ -169,10 +173,10 @@ XCSH_ARM64_MDM_QUALIFICATION_GUARD = (
     "github.event.pull_request.head.repo.full_name == github.repository"
 )
 XCSH_RESTRICTED_MAC_JOBS = {
+    XCSH_INTEL_SIGNING_JOB,
     *XCSH_ARM64_MDM_JOBS,
     (XCSH_ARM64_SIGNING_WORKFLOW, "sign-arm64"),
     (XCSH_ARM64_VERIFY_WORKFLOW, "verify"),
-    (XCSH_X64_QUALIFY_WORKFLOW, "rosetta"),
     (XCSH_X64_CI_WORKFLOW, "run"),
 }
 XCSH_COMPUTE_WORKFLOW = ".github/workflows/compute-benchmark.yml"
@@ -1447,6 +1451,26 @@ def allows_xcsh_arm64_signing(repository, relative, job_id, job, workflow):
     )
 
 
+def allows_xcsh_intel_signing(repository, key, job, workflow):
+    """Authorize the guarded Intel signing route in the pinned release controller."""
+    on = workflow_on(workflow)
+    condition = job.get("if")
+    route = job.get("runs-on")
+    return (
+        repository == XCSH_REPOSITORY
+        and key == XCSH_INTEL_SIGNING_JOB
+        and isinstance(on, dict)
+        and set(on) == {"workflow_call"}
+        and isinstance(route, str)
+        and " ".join(route.split()) == XCSH_INTEL_SIGNING_ROUTE
+        and job.get("environment") == "release"
+        and job.get("permissions", workflow.get("permissions"))
+        == {"actions": "read", "contents": "read"}
+        and isinstance(condition, str)
+        and " ".join(condition.split()) == XCSH_INTEL_SIGNING_GUARD
+    )
+
+
 def allows_xcsh_read_only_mac(repository, relative, job_id, job, workflow):
     """Authorize each dedicated Mac runner job with its exact read-only guard."""
     jobs = {
@@ -1455,12 +1479,6 @@ def allows_xcsh_read_only_mac(repository, relative, job_id, job, workflow):
             "workflow_call",
             XCSH_ARM64_VERIFY_GUARD,
             {"actions": "read", "contents": "read"},
-        ),
-        (XCSH_X64_QUALIFY_WORKFLOW, "rosetta"): (
-            XCSH_X64_ROUTE,
-            "workflow_dispatch",
-            XCSH_X64_QUALIFY_GUARD,
-            {"contents": "read"},
         ),
         (XCSH_X64_CI_WORKFLOW, "run"): (
             XCSH_X64_ROUTE,
@@ -1509,11 +1527,12 @@ def allows_xcsh_arm64_mdm(repository, key, job, workflow):
     ):
         return False
     if key == XCSH_ARM64_MDM_RELEASE:
+        release_routes = {XCSH_ARM64_MDM_RELEASE_ROUTE, XCSH_ARM64_MDM_LABEL}
         push = on.get("push")
         return (
             isinstance(push, dict)
             and push.get("tags") == ["v*"]
-            and " ".join(route.split()) == XCSH_ARM64_MDM_RELEASE_ROUTE
+            and " ".join(route.split()) in release_routes
             and " ".join(condition.split()) == XCSH_ARM64_MDM_RELEASE_GUARD
             and job.get("environment") == "release"
         )
@@ -1556,6 +1575,16 @@ def inventory(root, repository, policy, default_profile, routes):
                 validate_reusable_runner_inputs(job, routes, default_profile, repository)  # fmt: skip
             runs_on = scoped_route_label(repository, relative, job_id, job.get("runs-on"))  # fmt: skip
             key = (relative, job_id)
+            if (
+                key == XCSH_INTEL_SIGNING_JOB
+                and isinstance(runs_on, str)
+                and "xcsh-imac-release" in runs_on
+            ):
+                if not allows_xcsh_intel_signing(repository, key, job, workflow):
+                    message = "unapproved Intel signing runner or source guard"
+                    raise PolicyError(f"{relative}/{job_id}: {message}")
+                actual[key] = workflow
+                continue
             if (
                 key in XCSH_ARM64_MDM_JOBS
                 and isinstance(runs_on, str)
